@@ -10,7 +10,7 @@ pub use crate::protocol::{decode, encode, Request, Response, Snapshot};
 const SOCKET_PATH: &str = "/var/run/nexguard.sock";
 #[cfg(target_os = "linux")]
 const SOCKET_PATH: &str = "/run/nexguard.sock";
-pub const OPERATOR_UID_ENV: &str = "NEXGUARD_OPERATOR_UID";
+pub use crate::profiles::OPERATOR_UID_ENV;
 #[cfg(target_os = "macos")]
 const CONSOLE_DEVICE: &str = "/dev/console";
 
@@ -25,6 +25,7 @@ pub fn dispatch(engine: &Engine, request: Request) -> Response {
         Request::Leave => engine.leave(),
         Request::ClearIdentity => Ok(engine.clear_identity()),
         Request::AdvertiseExit { enabled } => engine.advertise_exit(enabled),
+        Request::JoinWithToken { token, name } => engine.join_with_token(token, name),
         Request::ApplyUpdate { binary, signature } => {
             crate::api::apply_update(&PathBuf::from(binary), &PathBuf::from(signature)).map(|()| engine.snapshot())
         }
@@ -32,6 +33,14 @@ pub fn dispatch(engine: &Engine, request: Request) -> Response {
             engine.disconnect();
             RESTART_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(engine.snapshot())
+        }
+        Request::SendDiagnostics { note } => {
+            return Response::report(crate::diag::upload(
+                std::env::consts::OS,
+                env!("CARGO_PKG_VERSION"),
+                &note,
+                "",
+            ))
         }
     };
     Response::from(result)
@@ -81,7 +90,7 @@ fn answer(engine: Arc<Engine>, stream: std::os::unix::net::UnixStream) {
     }
     let response = match decode::<Request>(&line) {
         Ok(request) => dispatch(&engine, request),
-        Err(error) => Response { ok: false, error, snapshot: None },
+        Err(error) => Response::from(Err(error)),
     };
     let mut writer = &stream;
     if let Ok(encoded) = encode(&response) {
@@ -142,6 +151,16 @@ fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
 
 #[cfg(unix)]
 pub fn request(request: &Request) -> Result<Snapshot, String> {
+    exchange(request)?.into_result()
+}
+
+#[cfg(unix)]
+pub fn send_diagnostics(note: String) -> Result<String, String> {
+    exchange(&Request::SendDiagnostics { note })?.into_report()
+}
+
+#[cfg(unix)]
+fn exchange(request: &Request) -> Result<Response, String> {
     use std::os::unix::net::UnixStream;
     let path = socket_path();
     let mut stream = UnixStream::connect(&path).map_err(|e| format!("{} ({}): {}", DAEMON_UNREACHABLE, e, DAEMON_START_HINT))?;
@@ -153,7 +172,7 @@ pub fn request(request: &Request) -> Result<Snapshot, String> {
     BufReader::new(&stream)
         .read_line(&mut line)
         .map_err(|e| format!("reply: {}", e))?;
-    decode::<Response>(&line)?.into_result()
+    decode::<Response>(&line)
 }
 
 pub const DAEMON_UNREACHABLE: &str = "background service is not running";

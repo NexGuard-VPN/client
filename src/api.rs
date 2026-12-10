@@ -484,19 +484,11 @@ pub struct DeviceCheckResp {
 }
 
 const ACCOUNT_TOKEN_FILE: &str = "account.token";
+const ERR_NO_CONFIG_DIR: &str = "Could not find a folder to save your sign-in in.";
 
-pub fn save_account_token(token: &str) {
-    let path = match crate::dirs_next() {
-        Some(dir) => dir.join(ACCOUNT_TOKEN_FILE),
-        None => return,
-    };
-    if std::fs::write(&path, token).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
-    }
+pub fn save_account_token(token: &str) -> Result<(), String> {
+    let dir = crate::dirs_next().ok_or(ERR_NO_CONFIG_DIR)?;
+    crate::profiles::save_private(&dir.join(ACCOUNT_TOKEN_FILE), token)
 }
 
 pub fn account_email() -> Option<String> {
@@ -596,6 +588,6 @@ pub fn poll_account_login(pairing_token: &str) -> Result<Option<String>, String>
     if resp.token.is_empty() {
         return Err("sign-in returned no token".to_string());
     }
-    save_account_token(&resp.token);
+    save_account_token(&resp.token)?;
     Ok(Some(resp.token))
 }

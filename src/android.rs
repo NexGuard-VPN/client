@@ -1,5 +1,5 @@
 use crate::protect::{self, Descriptor};
-use crate::session;
+use crate::{diag, session};
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
@@ -23,6 +23,7 @@ pub extern "system" fn Java_sh_nexguard_vpn_core_NexGuardNative_prepare(
     _class: JClass,
     config_json: JString,
 ) -> jstring {
+    diag::install_capture();
     let answer = match read(&mut env, &config_json) {
         Some(config) => session::prepare(&config),
         None => r#"{"ok":false,"error":"no configuration"}"#.to_owned(),
@@ -37,6 +38,7 @@ pub extern "system" fn Java_sh_nexguard_vpn_core_NexGuardNative_start(
     tun_fd: jint,
     config_json: JString,
 ) -> jint {
+    diag::install_capture();
     match read(&mut env, &config_json) {
         Some(config) => session::start(tun_fd, &config),
         None => -1,
@@ -54,6 +56,18 @@ pub extern "system" fn Java_sh_nexguard_vpn_core_NexGuardNative_status(
 #[no_mangle]
 pub extern "system" fn Java_sh_nexguard_vpn_core_NexGuardNative_stop(_env: JNIEnv, _class: JClass) {
     session::stop()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_sh_nexguard_vpn_core_NexGuardNative_uploadDiagnostics(
+    mut env: JNIEnv,
+    _class: JClass,
+    note: JString,
+    app_log: JString,
+) -> jstring {
+    let note = read(&mut env, &note).unwrap_or_default();
+    let app_log = read(&mut env, &app_log).unwrap_or_default();
+    hand_over(&env, session::upload_diagnostics(&note, &app_log))
 }
 
 /// A JNI global reference stays valid on every thread, so the session threads
@@ -96,6 +110,7 @@ pub extern "system" fn Java_sh_nexguard_vpn_core_NexGuardNative_installProtector
     _class: JClass,
     service: JObject,
 ) -> jboolean {
+    diag::install_capture();
     let Ok(vm) = env.get_java_vm() else {
         return JNI_FALSE;
     };

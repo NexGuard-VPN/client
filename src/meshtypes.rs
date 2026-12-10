@@ -291,6 +291,13 @@ pub struct MeshConfig {
     pub hosted_tun: Option<i32>,
 }
 
+impl MeshConfig {
+    pub fn serves_same_session(&self, requested: &MeshConfig) -> bool {
+        let strip = |config: &MeshConfig| MeshConfig { user_token: String::new(), ..config.clone() };
+        strip(self) == strip(requested)
+    }
+}
+
 impl Default for MeshConfig {
     fn default() -> Self {
         Self {

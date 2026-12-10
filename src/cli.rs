@@ -2,6 +2,7 @@ pub const JOIN_COMMAND: &str = "join";
 pub const JOIN_TOKEN_FLAG: &str = "--join-token";
 pub const MESH_FLAG: &str = "--mesh";
 pub const DAEMON_FLAG: &str = "--daemon";
+pub const SEND_LOGS_FLAG: &str = "--send-logs";
 
 const SERVICE_FLAGS: [&str; 3] = ["--share-internet", "--magic-dns", "--ssh"];
 const SERVICE_OPTIONS: [(&str, Option<&str>); 5] = [
@@ -14,6 +15,12 @@ const SERVICE_OPTIONS: [(&str, Option<&str>); 5] = [
 
 pub fn arg_value(args: &[String], flag: &str) -> Option<String> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1).cloned())
+}
+
+pub fn send_logs_note(args: &[String]) -> String {
+    arg_value(args, SEND_LOGS_FLAG)
+        .filter(|note| !note.starts_with('-'))
+        .unwrap_or_default()
 }
 
 /// `nexguard join <token>` and `--join-token <token>` are the same thing; the

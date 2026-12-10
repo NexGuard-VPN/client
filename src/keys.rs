@@ -35,8 +35,7 @@ pub fn load_or_generate_key() -> [u8; 32] {
         let root_path = std::path::PathBuf::from(LEGACY_ROOT_KEY);
         if root_path != path {
             if let Some(key) = try_load(&root_path) {
-                let _ = std::fs::write(&path, b64.encode(key));
-                secure_key_file(&path);
+                let _ = profiles::write_private(&path, b64.encode(key));
                 let _ = std::fs::remove_file(&root_path);
                 return key;
             }
@@ -44,8 +43,7 @@ pub fn load_or_generate_key() -> [u8; 32] {
     }
 
     let key = generate_private_key();
-    let _ = std::fs::write(&path, b64.encode(key));
-    secure_key_file(&path);
+    let _ = profiles::write_private(&path, b64.encode(key));
     key
 }
 
@@ -57,24 +55,9 @@ fn secure_key_file(path: &std::path::Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        fix_ownership(path);
     }
     #[cfg(not(unix))]
     let _ = path;
-}
-
-#[cfg(unix)]
-fn fix_ownership(path: &std::path::Path) {
-    if let Ok(user) = std::env::var("SUDO_USER") {
-        let _ = std::process::Command::new("chown")
-            .args([&user, &path.to_string_lossy().to_string()])
-            .status();
-        if let Some(dir) = path.parent() {
-            let _ = std::process::Command::new("chown")
-                .args([&user, &dir.to_string_lossy().to_string()])
-                .status();
-        }
-    }
 }
 
 pub fn generate_private_key() -> [u8; 32] {
@@ -106,7 +89,7 @@ pub fn generate_client_name() -> String {
                 if let Ok(id) = std::fs::read_to_string(&root_id) {
                     let id = id.trim().to_string();
                     if !id.is_empty() {
-                        let _ = std::fs::write(&id_path, &id);
+                        let _ = profiles::write_private(&id_path, &id);
                         let _ = std::fs::remove_file(&root_id);
                         return id;
                     }
@@ -134,9 +117,7 @@ pub fn generate_client_name() -> String {
         }
 
         let name = format!("{}-{}-{:02x}{:02x}", hostname, os_name, seed[0], seed[1]);
-        let _ = std::fs::write(&id_path, &name);
-        #[cfg(unix)]
-        fix_ownership(&id_path);
+        let _ = profiles::write_private(&id_path, &name);
         name
     })
 }

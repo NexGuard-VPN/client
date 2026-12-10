@@ -11,6 +11,8 @@ const MEMBERS_PATH: &str = "/api/mesh/members";
 const PROJECTS_PATH: &str = "/api/projects";
 const JOIN_TOKENS_SUFFIX: &str = "/join-tokens";
 pub const IDENTITY_FILE: &str = "mesh.json";
+const ERR_JOIN_TOKEN_REJECTED: &str =
+    "This join token is not valid any more. Ask a project admin for a new one.";
 const NETMAP_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 
 pub fn enroll(user_token: &str, req: &EnrollRequest) -> Result<MeshIdentity, String> {
@@ -29,7 +31,7 @@ pub fn enroll(user_token: &str, req: &EnrollRequest) -> Result<MeshIdentity, Str
         },
     )?;
     if status != 200 {
-        return Err(enroll_error(status, &resp));
+        return Err(enroll_error(status, &resp, req.join_token.is_some()));
     }
     let mut identity: MeshIdentity =
         serde_json::from_str(&resp).map_err(|e| format!("parse enroll: {} — {}", e, resp))?;
@@ -326,7 +328,7 @@ pub fn leave(token: &str, device_id: &str) -> Result<(), String> {
     }
 }
 
-fn enroll_error(status: u16, body: &str) -> String {
+fn enroll_error(status: u16, body: &str, joining: bool) -> String {
     let code = serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|v| v["error"].as_str().map(|s| s.to_string()))
@@ -334,6 +336,7 @@ fn enroll_error(status: u16, body: &str) -> String {
     match (status, code.as_str()) {
         (402, "plan_required") => "Your plan does not include the mesh network.".to_string(),
         (402, "device_limit") => "You have reached the device limit for your plan.".to_string(),
+        (401, _) | (403, _) if joining => ERR_JOIN_TOKEN_REJECTED.to_string(),
         (401, _) | (403, _) => "Sign in again to join the mesh network.".to_string(),
         _ => format!("Could not join the mesh network: HTTP {} — {}", status, body),
     }
@@ -350,18 +353,9 @@ pub fn load_identity() -> Option<MeshIdentity> {
 }
 
 pub fn save_identity(identity: &MeshIdentity) {
-    let path = match identity_path() {
-        Some(p) => p,
-        None => return,
-    };
+    let Some(path) = identity_path() else { return };
     if let Ok(json) = serde_json::to_string_pretty(identity) {
-        if std::fs::write(&path, json).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            }
-        }
+        let _ = crate::profiles::write_private(&path, json);
     }
 }
 

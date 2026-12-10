@@ -9,9 +9,12 @@ pub mod engine;
 pub mod protocol;
 pub mod service;
 #[cfg(feature = "gui")]
+mod explain;
+#[cfg(feature = "gui")]
 mod modal;
 mod derp;
 mod derpframe;
+mod diag;
 mod dial;
 mod disco;
 mod dns;
@@ -36,6 +39,7 @@ mod stun;
 #[cfg(feature = "gui")]
 pub mod tray;
 pub mod tun;
+mod wake;
 pub use keys::*;
 #[cfg(feature = "gui")]
 mod ui;
@@ -71,6 +75,7 @@ fn print_help() {
     println!("  --daemon                  Wait for the app to ask for a tunnel (used by the boot service)");
     println!("  --status                  Print what the running daemon is doing");
     println!("  --devices                 List the devices in the network this machine is in");
+    println!("  --send-logs [NOTE]        Send recent logs to NexGuard support and print the report id");
     println!("  --install-service         Start automatically on boot (needs root)");
     println!("  --uninstall-service       Remove the boot service");
     println!("  -v, --version             Print version and exit");
@@ -87,6 +92,10 @@ fn main() {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
         return;
+    }
+
+    if args.iter().any(|a| a == cli::DAEMON_FLAG) || autoconnect_headless() {
+        diag::install_capture();
     }
 
     eprintln!(
@@ -113,6 +122,10 @@ fn main() {
     }
     if args.iter().any(|a| a == "--devices") {
         print_devices();
+        return;
+    }
+    if args.iter().any(|a| a == cli::SEND_LOGS_FLAG) {
+        send_logs(&args);
         return;
     }
     if args.iter().any(|a| a == cli::DAEMON_FLAG) {
@@ -425,6 +438,22 @@ fn print_devices() {
             std::process::exit(1);
         }
     }
+}
+
+#[cfg(unix)]
+fn send_logs(argv: &[String]) {
+    match control::send_diagnostics(cli::send_logs_note(argv)) {
+        Ok(id) => println!("{}", id),
+        Err(e) => {
+            eprintln!("[nexguard] send logs: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn send_logs(_argv: &[String]) {
+    eprintln!("[nexguard] --send-logs needs the daemon, which this platform does not run");
 }
 
 #[cfg(not(unix))]

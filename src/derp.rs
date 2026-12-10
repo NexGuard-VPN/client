@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::derpframe::{self, FRAME_RELAY, KEY_LEN};
+use crate::idle::IdleBackoff;
+use crate::wake::{Rest, Waker};
 
 const QUEUE_DEPTH: usize = 256;
 const READ_BUF: usize = 32 * 1024;
@@ -25,6 +27,13 @@ pub struct DerpClient {
     inbound: Receiver<Packet>,
     connected: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
+    outbound_ready: Waker,
+}
+
+impl Drop for DerpClient {
+    fn drop(&mut self) {
+        self.outbound_ready.wake();
+    }
 }
 
 impl DerpClient {
@@ -33,12 +42,15 @@ impl DerpClient {
         token: String,
         public_key_b64: String,
         shutdown: Arc<AtomicBool>,
+        inbound_ready: Waker,
     ) -> Self {
         let (out_tx, out_rx) = sync_channel::<Packet>(QUEUE_DEPTH);
         let (in_tx, in_rx) = sync_channel::<Packet>(QUEUE_DEPTH);
         let connected = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicU64::new(0));
 
+        let outbound_ready = Waker::new();
+        let thread_outbound_ready = outbound_ready.clone();
         let thread_connected = Arc::clone(&connected);
         std::thread::spawn(move || {
             let mut backoff = RECONNECT_MIN;
@@ -55,7 +67,12 @@ impl DerpClient {
                     Ok(mut stream) => {
                         backoff = RECONNECT_MIN;
                         thread_connected.store(true, Ordering::Relaxed);
-                        run_session(&mut stream, &out_rx, &in_tx, &shutdown);
+                        let mut rest = Rest::new(
+                            &[stream_fd(&stream)],
+                            thread_outbound_ready.clone(),
+                            IdleBackoff::new(IDLE_SLEEP, IDLE_SLEEP),
+                        );
+                        run_session(&mut stream, &out_rx, &in_tx, &shutdown, &inbound_ready, &mut rest);
                         thread_connected.store(false, Ordering::Relaxed);
                     }
                     Err(_) => {
@@ -74,6 +91,7 @@ impl DerpClient {
             inbound: in_rx,
             connected,
             dropped,
+            outbound_ready,
         }
     }
 
@@ -86,7 +104,10 @@ impl DerpClient {
             return false;
         }
         match self.outbound.try_send((*dst, data.to_vec())) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.outbound_ready.wake();
+                true
+            }
             Err(_) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 false
@@ -104,6 +125,8 @@ fn run_session<S: Read + Write>(
     outbound: &Receiver<Packet>,
     inbound: &SyncSender<Packet>,
     shutdown: &AtomicBool,
+    inbound_ready: &Waker,
+    rest: &mut Rest,
 ) {
     let mut pending: Vec<u8> = Vec::with_capacity(READ_BUF);
     let mut read_buf = vec![0u8; READ_BUF];
@@ -150,12 +173,13 @@ fn run_session<S: Read + Write>(
         }
 
         let mut consumed = 0;
+        let mut relayed = false;
         loop {
             match derpframe::next_frame(&pending[consumed..]) {
                 Ok(Some((frame, size))) => {
                     if frame.kind == FRAME_RELAY {
                         if let Some((src, data)) = derpframe::split_addressed(frame.payload) {
-                            let _ = inbound.try_send((src, data.to_vec()));
+                            relayed |= inbound.try_send((src, data.to_vec())).is_ok();
                         }
                     }
                     consumed += size;
@@ -165,6 +189,9 @@ fn run_session<S: Read + Write>(
             }
         }
 
+        if relayed {
+            inbound_ready.wake();
+        }
         if consumed > 0 {
             pending.drain(..consumed);
         }
@@ -172,10 +199,22 @@ fn run_session<S: Read + Write>(
             pending.shrink_to_fit();
         }
 
-        if !did_work {
-            std::thread::sleep(IDLE_SLEEP);
+        if did_work {
+            rest.busy();
+        } else {
+            rest.until(last_keepalive + KEEPALIVE_INTERVAL);
         }
     }
+}
+
+#[cfg(unix)]
+fn stream_fd(stream: &crate::dial::UpgradedStream) -> Option<i32> {
+    Some(std::os::fd::AsRawFd::as_raw_fd(&stream.sock))
+}
+
+#[cfg(not(unix))]
+fn stream_fd(_stream: &crate::dial::UpgradedStream) -> Option<i32> {
+    None
 }
 
 fn is_retryable(e: &std::io::Error) -> bool {

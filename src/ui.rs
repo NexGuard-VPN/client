@@ -7,6 +7,7 @@ use crate::protocol::{EngineState, Request, SessionView, Snapshot};
 use crate::meshapi::{MeshDeviceView, MeshIdentity, MeshMember, Project};
 use crate::meshnet::{MeshConfig, MeshPeerView, PeerPath};
 use crate::profiles::AppSettings;
+use crate::explain::*;
 
 #[derive(Clone, PartialEq)]
 enum ConnectionState {
@@ -47,6 +48,7 @@ enum Action {
     ApproveDevice(String),
     ReloadProjects,
     ReloadTeam,
+    RejoinWithToken,
     ConfirmSignOut,
     ConfirmLeave,
     SignOut,
@@ -159,12 +161,18 @@ struct VpnApp {
     invite: Remote<crate::meshapi::MeshInvite>,
     accept: Remote<crate::meshapi::AcceptedInvite>,
     team_task: Remote<()>,
+    diag_report: Remote<String>,
     exit_geo: Remote<crate::api::GeoInfo>,
     exit_geo_at: Option<std::time::Instant>,
     invite_email: String,
     invite_role: String,
     invite_devices: u32,
     accept_token: String,
+    rejoin: Remote<Snapshot>,
+    rejoin_token: String,
+    rejoin_open: bool,
+    membership_error: Option<String>,
+    config_blocked: Option<std::path::PathBuf>,
     mesh_identity: Option<MeshIdentity>,
     mesh_device_name: String,
     mesh_exit_node: Option<String>,
@@ -238,6 +246,7 @@ impl Default for VpnApp {
             roster_peers: Vec::new(),
             invite: Remote::new(),
             accept: Remote::new(),
+            diag_report: Remote::new(),
             team_task: Remote::new(),
             exit_geo: Remote::new(),
             exit_geo_at: None,
@@ -245,12 +254,15 @@ impl Default for VpnApp {
             invite_role: ROLE_MEMBER.to_string(),
             invite_devices: DEFAULT_INVITE_DEVICES,
             accept_token: String::new(),
+            rejoin: Remote::new(),
+            rejoin_token: String::new(),
+            rejoin_open: false,
+            membership_error: None,
+            config_blocked: crate::profiles::unwritable_config(),
             mesh_identity: None,
             mesh_device_name: crate::generate_client_name(),
-            mesh_exit_node: optional(&settings.mesh_exit_node),
-            mesh_exit_enabled: settings
-                .mesh_exit_enabled
-                .unwrap_or(!settings.mesh_exit_node.trim().is_empty()),
+            mesh_exit_node: saved_exit(&settings).0,
+            mesh_exit_enabled: saved_exit(&settings).1,
             mesh_network_id: optional(&settings.mesh_network_id),
             share_internet: settings.mesh_advertise_exit_node,
             settings_advertise_routes: settings.advertise_routes.clone(),
@@ -297,6 +309,8 @@ impl VpnApp {
             return;
         }
         self.disconnecting.store(false, Ordering::Relaxed);
+        self.membership_error = None;
+        self.adopt_saved_exit();
         *self.state.lock().unwrap() = ConnectionState::Connecting;
         self.exit_geo.reset();
         self.exit_geo_at = None;
@@ -737,6 +751,12 @@ impl VpnApp {
             self.members.reset();
             self.devices.reset();
         }
+        self.diag_report.poll();
+        if self.rejoin.poll() {
+            if let Some(snap) = self.rejoin.value.take() {
+                self.adopt_rejoin(snap);
+            }
+        }
         if self.accept.poll() {
             if let Some(accepted) = self.accept.value.take() {
                 self.adopt_invite(accepted);
@@ -789,6 +809,20 @@ impl VpnApp {
         self.view = View::Home;
     }
 
+    fn adopt_rejoin(&mut self, snap: Snapshot) {
+        self.rejoin_token.clear();
+        self.rejoin_open = false;
+        self.membership_error = None;
+        self.mesh_exit_node = None;
+        self.mesh_exit_enabled = false;
+        self.persist_settings();
+        self.adopt_snapshot(snap);
+    }
+
+    fn joined_network_name(&self) -> Option<String> {
+        self.joined_network().map(|identity| identity.network.dns_suffix.clone())
+    }
+
     fn identity_is_foreign(&self) -> bool {
         let Some(selected) = self.project_id.as_deref() else { return false };
         let Some(identity) = self.mesh_identity.as_ref() else { return false };
@@ -803,6 +837,15 @@ impl VpnApp {
         self.devices.reset();
         self.invite.reset();
         self.team_task.reset();
+    }
+
+    fn adopt_saved_exit(&mut self) {
+        let saved = crate::profiles::load_settings();
+        let (node, enabled) = saved_exit(&saved);
+        self.mesh_exit_node = node;
+        self.mesh_exit_enabled = enabled;
+        self.saved_settings.mesh_exit_node = saved.mesh_exit_node;
+        self.saved_settings.mesh_exit_enabled = saved.mesh_exit_enabled;
     }
 
     fn effective_exit(&self) -> Option<String> {
@@ -834,9 +877,10 @@ impl VpnApp {
         }
         let rows = self.device_rows();
         let ids: Vec<&str> = exit_candidates(&rows).iter().map(|row| row.device_id.as_str()).collect();
-        if let Some(node) = exit_to_enable(self.mesh_exit_node.as_deref(), &ids) {
-            self.set_exit(true, Some(node));
+        if ids.is_empty() {
+            return;
         }
+        self.set_exit(true, exit_to_enable(self.mesh_exit_node.as_deref(), &ids));
     }
 
     fn select_project(&mut self, id: String) {
@@ -927,6 +971,7 @@ impl VpnApp {
     }
 
     fn refresh_account(&mut self) {
+        self.config_blocked = crate::profiles::unwritable_config();
         self.account = crate::api::account_email();
         self.signed_in = crate::api::load_account_token().is_some();
     }
@@ -1256,6 +1301,19 @@ impl VpnApp {
             Action::ApproveDevice(device_id) => self.approve_device(device_id),
             Action::ReloadProjects => self.projects.reset(),
             Action::ReloadTeam => self.refresh_team(),
+            Action::RejoinWithToken => {
+                let token = self.rejoin_token.trim().to_string();
+                if token.is_empty() || self.rejoin.loading {
+                    return;
+                }
+                if self.busy() {
+                    self.disconnect();
+                }
+                self.rejoin.reset();
+                let backend = Arc::clone(&self.backend);
+                let name = self.mesh_device_name.clone();
+                self.rejoin.start(move || backend.request(Request::JoinWithToken { token, name }));
+            }
             Action::SignOut => self.sign_out(),
             Action::ConfirmSignOut => {
                 self.modal = Some(Modal::confirm(
@@ -1284,14 +1342,8 @@ impl VpnApp {
 const APP_NAME: &str = "NexGuard";
 const DOWNLOAD_URL: &str = "https://nexguard.sh/download";
 const INSTALL_COMMAND: &str = "curl -fsSL https://nexguard.sh/install | bash";
-const HTTP_MARKER: &str = "HTTP ";
-const PLACEHOLDER: &str = "{}";
 const CANCELLED_MARKER: &str = "cancelled";
 const SEPARATOR: &str = " · ";
-const CODE_PROJECT_REQUIRED: &str = "project_required";
-const CODE_PROJECT_NOT_EMPTY: &str = "project_not_empty";
-const TRANSPORT_PREFIXES: [&str; 6] =
-    ["resolve ", "connect ", "tls ", "send:", "read:", "invalid host "];
 
 const UPDATE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(4 * 3600);
 const SNAPSHOT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1000);
@@ -1338,6 +1390,17 @@ impl Backend {
             Backend::Daemon => crate::control::request(&request),
             #[cfg(not(unix))]
             Backend::Local(engine) => crate::control::dispatch(engine, request).into_result(),
+        }
+    }
+
+    fn send_diagnostics(&self) -> Result<String, String> {
+        match self {
+            #[cfg(unix)]
+            Backend::Daemon => crate::control::send_diagnostics(String::new()),
+            #[cfg(not(unix))]
+            Backend::Local(engine) => {
+                crate::control::dispatch(engine, Request::SendDiagnostics { note: String::new() }).into_report()
+            }
         }
     }
 
@@ -1409,13 +1472,6 @@ const ERR_NO_SIGNIN: &str =
 const ERR_NO_MESH: &str =
     "This control plane does not support device networks. Check the control plane address in Settings.";
 const ERR_NO_UPDATE: &str = "No update is published for this build yet.";
-const ERR_EXPIRED: &str = "Your session has expired. Sign in again.";
-const ERR_PLAN: &str = "Your plan does not include this.";
-const ERR_PROJECT_REQUIRED: &str = "Choose a project first.";
-const ERR_PROJECT_NOT_EMPTY: &str = "That project still has devices in it.";
-const ERR_SERVICE: &str = "The service is having trouble. Try again in a moment.";
-const ERR_OFFLINE: &str = "Could not reach the control plane. Check your connection.";
-const ERR_GENERIC: &str = "Something went wrong. Try again.";
 const CONNECT_FAILED: &str = "Could not connect";
 
 const PROJECTS_LOADING: &str = "Loading your projects...";
@@ -1487,6 +1543,11 @@ const DEVICE_ADD: &str = "+ Add a device";
 const JOINED_TITLE: &str = "Joined with a project token";
 const JOINED_SIGNIN_TIP: &str = "sign in to create projects or add devices of your own";
 const JOINED_DEVICES_HINT: &str = "Connect to see the other devices in this network.";
+const JOINED_REJOIN_TOGGLE: &str = "Join with a new token";
+const JOINED_REJOIN_HINT: &str = "Paste the join token a project admin gave you.";
+const JOINED_REJOIN_PLACEHOLDER: &str = "Join token";
+const JOINED_REJOIN_ACTION: &str = "Join";
+const CONFIG_BLOCKED: &str = "NexGuard cannot write to {}, so your sign-in and settings will not be saved. Run this in a terminal, then restart the app:";
 const TAG_PROVISIONED: &str = "provisioned";
 const TAG_SHARES: &str = "shares internet";
 const PATH_DIRECT: &str = "direct";
@@ -1581,6 +1642,10 @@ const LEAVE_CONFIRM: &str = "Leave";
 const ACCOUNT_SECTION: &str = "Account";
 const ACCOUNT_TIP: &str = "the account this app is signed in to";
 const SIGN_OUT: &str = "Sign out";
+const DIAG_SECTION: &str = "Support";
+const DIAG_SEND: &str = "Send logs";
+const DIAG_SENDING: &str = "Sending...";
+const DIAG_SENT: &str = "Report id:";
 const SIGN_OUT_BODY: &str =
     "NexGuard will disconnect and return to the sign-in screen. This device stays in its project.";
 
@@ -1623,47 +1688,6 @@ fn now_secs() -> u64 {
 
 fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{} {}", count, if count == 1 { one } else { many })
-}
-
-fn http_status(raw: &str) -> Option<u16> {
-    let rest = raw.split(HTTP_MARKER).nth(1)?;
-    rest.chars()
-        .take_while(char::is_ascii_digit)
-        .collect::<String>()
-        .parse()
-        .ok()
-}
-
-fn error_code(raw: &str) -> String {
-    raw.find('{')
-        .and_then(|i| serde_json::from_str::<serde_json::Value>(raw[i..].trim()).ok())
-        .and_then(|v| {
-            v.get("error")
-                .or_else(|| v.get("status"))
-                .and_then(|e| e.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_default()
-}
-
-fn already_friendly(raw: &str) -> bool {
-    raw.ends_with('.') && raw.chars().next().is_some_and(|c| c.is_uppercase())
-}
-
-fn explain(raw: &str, missing: &str) -> String {
-    match (http_status(raw), error_code(raw).as_str()) {
-        (Some(404), _) => missing.to_string(),
-        (Some(401) | Some(403), _) => ERR_EXPIRED.to_string(),
-        (Some(402), _) => ERR_PLAN.to_string(),
-        (Some(409), CODE_PROJECT_REQUIRED) => ERR_PROJECT_REQUIRED.to_string(),
-        (Some(409), CODE_PROJECT_NOT_EMPTY) => ERR_PROJECT_NOT_EMPTY.to_string(),
-        (Some(status), _) if status >= 500 => ERR_SERVICE.to_string(),
-        (Some(_), _) => ERR_GENERIC.to_string(),
-        (None, CODE_PROJECT_REQUIRED) => ERR_PROJECT_REQUIRED.to_string(),
-        (None, _) if already_friendly(raw) => raw.to_string(),
-        (None, _) if TRANSPORT_PREFIXES.iter().any(|p| raw.starts_with(p)) => ERR_OFFLINE.to_string(),
-        _ => ERR_GENERIC.to_string(),
-    }
 }
 
 fn pending_routes(device: &MeshDeviceView) -> Vec<String> {
@@ -1752,10 +1776,13 @@ fn effective_exit(enabled: bool, node: Option<&str>) -> Option<String> {
 }
 
 fn exit_to_enable(remembered: Option<&str>, candidates: &[&str]) -> Option<String> {
-    remembered
-        .filter(|id| candidates.contains(id))
-        .or_else(|| candidates.first().copied())
-        .map(str::to_string)
+    remembered.filter(|id| candidates.contains(id)).map(str::to_string)
+}
+
+fn saved_exit(settings: &AppSettings) -> (Option<String>, bool) {
+    let node = optional(&settings.mesh_exit_node);
+    let enabled = settings.mesh_exit_enabled.unwrap_or(node.is_some());
+    (node, enabled)
 }
 
 fn exit_label(selected: Option<&str>, rows: &[DeviceRow]) -> String {
@@ -2357,6 +2384,7 @@ impl eframe::App for VpnApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
+                draw_config_warning(ui, self);
                 if self.signed_in {
                     draw_app_bar(ui, self);
                     draw_view(ui, self, &state);
@@ -2371,11 +2399,17 @@ impl eframe::App for VpnApp {
         draw_status_strip(ctx, self.protection(&state));
 
         if let ConnectionState::Error(ref msg) = state {
-            if self.error_modal_for.as_deref() != Some(msg.as_str()) {
+            let network = self.joined_network_name();
+            let lost = network.as_deref().and_then(|name| membership_lost(msg, name));
+            if let Some(message) = lost {
+                self.membership_error = Some(message);
+                self.rejoin_open = true;
+                *self.state.lock().unwrap() = ConnectionState::Disconnected;
+            } else if self.error_modal_for.as_deref() != Some(msg.as_str()) {
                 use crate::modal::{ButtonStyle, Modal, ModalAction, ModalButton};
                 self.modal = Some(Modal::error(
                     CONNECT_FAILED,
-                    &explain(msg, ERR_NO_MESH),
+                    &explain_for(msg, ERR_NO_MESH, network.as_deref()),
                     vec![
                         ModalButton::new(ACTION_DISMISS, ButtonStyle::Ghost, ModalAction::Dismiss),
                         ModalButton::new(ACTION_RETRY, ButtonStyle::Primary, ModalAction::RetryConnect),
@@ -2698,12 +2732,94 @@ fn draw_joined(ui: &mut egui::Ui, app: &mut VpnApp, state: &ConnectionState) {
             }
         });
     });
+    if let Some(ref message) = app.signin_error {
+        ui.add_space(6.0);
+        danger_text(ui, message);
+    }
     ui.add_space(8.0);
     ui.separator();
+    draw_rejoin(ui, app, &mut action);
     draw_network(ui, app, state, &mut action);
     if let Some(action) = action {
         app.apply(action);
     }
+}
+
+fn draw_rejoin(ui: &mut egui::Ui, app: &mut VpnApp, action: &mut Option<Action>) {
+    let t = theme();
+    if let Some(ref message) = app.membership_error {
+        ui.add_space(10.0);
+        danger_text(ui, message);
+    }
+    ui.add_space(6.0);
+    let expanded = app.rejoin_open;
+    let mut toggle = false;
+    ui.horizontal(|ui| {
+        toggle |= quiet_button(ui, JOINED_REJOIN_TOGGLE, t.text_muted).clicked();
+        toggle |= caret(ui, t.text_muted, expanded);
+    });
+    if toggle {
+        app.rejoin_open = !expanded;
+    }
+    if !expanded {
+        return;
+    }
+    let pending = app.rejoin.loading;
+    let error = app.rejoin.error.clone();
+    card(ui, |ui| {
+        ui.label(lbl(JOINED_REJOIN_HINT));
+        ui.add_space(8.0);
+        let field = text_field(ui, &mut app.rejoin_token, JOINED_REJOIN_PLACEHOLDER);
+        let submitted = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let ready = !app.rejoin_token.trim().is_empty() && !pending;
+            let btn = egui::Button::new(
+                egui::RichText::new(JOINED_REJOIN_ACTION).size(13.0).strong().color(t.accent_ink),
+            )
+            .fill(t.accent)
+            .min_size(egui::vec2(90.0, 30.0));
+            let clicked =
+                ui.add_enabled(ready, btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+            if clicked || (submitted && ready) {
+                *action = Some(Action::RejoinWithToken);
+            }
+            if ghost_button(ui, ACTION_PASTE, t.text_secondary, 80.0).clicked() {
+                if let Some(text) = read_clipboard() {
+                    app.rejoin_token = text.trim().to_owned();
+                }
+            }
+            if pending {
+                ui.spinner();
+            }
+        });
+        if let Some(ref message) = error {
+            ui.add_space(8.0);
+            danger_text(ui, &explain(message, ERR_NO_MESH));
+        }
+    });
+}
+
+fn draw_config_warning(ui: &mut egui::Ui, app: &VpnApp) {
+    let t = theme();
+    let Some(ref blocked) = app.config_blocked else { return };
+    let Some(dir) = crate::profiles::config_dir() else { return };
+    ui.add_space(10.0);
+    egui::Frame::default()
+        .fill(t.danger.linear_multiply(0.1))
+        .corner_radius(cr(12))
+        .inner_margin(14.0)
+        .show(ui, |ui| {
+            danger_text(ui, &CONFIG_BLOCKED.replacen(PLACEHOLDER, &blocked.display().to_string(), 1));
+            ui.add_space(8.0);
+            link_box(ui, &crate::profiles::ownership_command(&dir));
+        });
+    ui.add_space(6.0);
+}
+
+fn danger_text(ui: &mut egui::Ui, message: &str) {
+    let t = theme();
+    ui.add(egui::Label::new(egui::RichText::new(message).size(12.0).color(t.danger)).wrap());
 }
 
 fn draw_network(
@@ -2896,7 +3012,7 @@ fn draw_this_device(
         }
 
         ui.add_space(12.0);
-        let mut routed = app.mesh_exit_enabled && selected.is_some();
+        let mut routed = app.mesh_exit_enabled && (selected.is_some() || !candidates.is_empty());
         let resp = ui
             .add_enabled_ui(!candidates.is_empty() || routed, |ui| switch(ui, &mut routed, EXIT_TOGGLE))
             .inner;
@@ -3675,6 +3791,28 @@ fn draw_settings(ui: &mut egui::Ui, app: &mut VpnApp) {
         }
     });
     ui.add_space(8.0);
+    card(ui, |ui| {
+        ui.label(egui::RichText::new(DIAG_SECTION).size(14.0).strong().color(t.text));
+        ui.add_space(8.0);
+        let label = if app.diag_report.loading { DIAG_SENDING } else { DIAG_SEND };
+        if ui.add_enabled_ui(!app.diag_report.loading, |ui| ghost_button(ui, label, t.text_secondary, 190.0)).inner.clicked() {
+            let backend = Arc::clone(&app.backend);
+            app.diag_report.reset();
+            app.diag_report.start(move || backend.send_diagnostics());
+        }
+        if let Some(id) = app.diag_report.value.clone() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(DIAG_SENT).size(12.0).color(t.text_muted));
+                ui.add(egui::Label::new(egui::RichText::new(id).size(12.0).monospace().color(t.text)).selectable(true));
+            });
+        }
+        if let Some(error) = app.diag_report.error.clone() {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(error).size(12.0).color(t.danger));
+        }
+    });
+    ui.add_space(8.0);
     ui.vertical_centered(|ui| {
         ui.label(egui::RichText::new(version_text()).size(11.0).color(t.text_muted));
     });
@@ -3833,10 +3971,25 @@ mod tests {
     }
 
     #[test]
-    fn turning_the_internet_on_falls_back_to_the_first_sharing_device() {
+    fn turning_the_internet_on_never_picks_a_device_the_user_did_not_choose() {
         let candidates = ["dev_frankfurt", "dev_helsinki"];
-        assert_eq!(exit_to_enable(Some("dev_gone"), &candidates), Some("dev_frankfurt".to_string()));
-        assert_eq!(exit_to_enable(None, &candidates), Some("dev_frankfurt".to_string()));
+        assert_eq!(exit_to_enable(Some("dev_gone"), &candidates), None);
+        assert_eq!(exit_to_enable(None, &candidates), None);
+    }
+
+    #[test]
+    fn the_saved_exit_is_read_as_written() {
+        let chosen = AppSettings {
+            mesh_exit_node: "dev_helsinki".into(),
+            mesh_exit_enabled: Some(true),
+            ..AppSettings::default()
+        };
+        assert_eq!(saved_exit(&chosen), (Some("dev_helsinki".to_string()), true));
+        let paused = AppSettings { mesh_exit_enabled: Some(false), ..chosen.clone() };
+        assert_eq!(saved_exit(&paused), (Some("dev_helsinki".to_string()), false));
+        let legacy = AppSettings { mesh_exit_enabled: None, ..chosen };
+        assert_eq!(saved_exit(&legacy), (Some("dev_helsinki".to_string()), true));
+        assert_eq!(saved_exit(&AppSettings::default()), (None, false));
     }
 
     #[test]

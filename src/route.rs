@@ -540,7 +540,7 @@ fn dns_state_path() -> Option<std::path::PathBuf> {
 fn persist_dns_state(entries: &[DnsEntry]) {
     let Some(path) = dns_state_path() else { return };
     if let Ok(data) = serde_json::to_vec(entries) {
-        let _ = std::fs::write(path, data);
+        let _ = crate::profiles::write_private(&path, data);
     }
 }
 

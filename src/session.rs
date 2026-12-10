@@ -268,6 +268,14 @@ pub fn status() -> String {
     .to_string()
 }
 
+pub fn upload_diagnostics(note: &str, app_log: &str) -> String {
+    match crate::diag::upload(std::env::consts::OS, "", note, app_log) {
+        Ok(id) => json!({ "id": id }),
+        Err(error) => json!({ "error": error }),
+    }
+    .to_string()
+}
+
 pub fn stop() {
     remember_error("");
     let session = match sessions().lock() {

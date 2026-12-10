@@ -7,6 +7,7 @@ mod desktop;
 pub mod allowed;
 mod derp;
 mod derpframe;
+pub mod diag;
 mod dial;
 mod disco;
 mod dns;
@@ -28,6 +29,7 @@ pub mod rng;
 pub mod session;
 mod stun;
 pub mod tun;
+pub mod wake;
 
 #[cfg(target_os = "android")]
 pub mod android;

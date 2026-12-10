@@ -21,7 +21,7 @@ fn exe_path() -> String {
 /// The uid that asked for the install, so the daemon later lets that user's
 /// own session drive it without root.
 fn operator_uid() -> Option<String> {
-    ["PKEXEC_UID", "SUDO_UID"]
+    crate::profiles::INVOKER_UID_ENVS
         .iter()
         .find_map(|key| std::env::var(key).ok())
         .filter(|v| v.parse::<u32>().is_ok())

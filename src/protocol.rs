@@ -85,12 +85,20 @@ pub enum Request {
     AdvertiseExit { enabled: bool },
     ApplyUpdate { binary: String, signature: String },
     Restart,
+    SendDiagnostics { note: String },
+    JoinWithToken { token: String, name: String },
 }
 
 impl Request {
     pub fn timeout(&self) -> Duration {
         match self {
-            Request::Connect { .. } | Request::ApplyUpdate { .. } | Request::Leave => LONG_TIMEOUT,
+            Request::Connect { .. }
+            | Request::ApplyUpdate { .. }
+            | Request::Leave
+            | Request::SendDiagnostics { .. }
+            | Request::JoinWithToken { .. } => {
+                LONG_TIMEOUT
+            },
             _ => QUICK_TIMEOUT,
         }
     }
@@ -103,13 +111,30 @@ pub struct Response {
     pub error: String,
     #[serde(default)]
     pub snapshot: Option<Snapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
 }
 
 impl Response {
     pub fn from(result: Result<Snapshot, String>) -> Self {
         match result {
-            Ok(snapshot) => Self { ok: true, error: String::new(), snapshot: Some(snapshot) },
-            Err(error) => Self { ok: false, error, snapshot: None },
+            Ok(snapshot) => Self { ok: true, error: String::new(), snapshot: Some(snapshot), report: None },
+            Err(error) => Self { ok: false, error, snapshot: None, report: None },
+        }
+    }
+
+    pub fn report(result: Result<String, String>) -> Self {
+        match result {
+            Ok(id) => Self { ok: true, error: String::new(), snapshot: None, report: Some(id) },
+            Err(error) => Self::from(Err(error)),
+        }
+    }
+
+    pub fn into_report(self) -> Result<String, String> {
+        match (self.ok, self.report) {
+            (true, Some(id)) => Ok(id),
+            (true, None) => Err("empty reply".into()),
+            (false, _) => Err(self.error),
         }
     }
 

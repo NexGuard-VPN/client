@@ -148,11 +148,13 @@ pub fn connect(config: MeshConfig, shutdown: Arc<AtomicBool>) -> Result<MeshStat
         .cloned()
         .ok_or_else(|| "mesh: control plane returned no relay".to_string())?;
 
+    let packets_ready = crate::wake::Waker::new();
     let derp_client = derp::DerpClient::start(
         relay_host.clone(),
         identity.token.clone(),
         public_key_b64.clone(),
         Arc::clone(&shutdown),
+        packets_ready.clone(),
     );
 
     let exit_peer = config
@@ -189,6 +191,7 @@ pub fn connect(config: MeshConfig, shutdown: Arc<AtomicBool>) -> Result<MeshStat
             dns::UdpUpstream::open(&upstream_server(&config))
                 .map(|upstream| Box::new(upstream) as Box<dyn dns::Upstream>),
             config.mtu,
+            packets_ready.clone(),
         )
     });
 
@@ -217,6 +220,7 @@ pub fn connect(config: MeshConfig, shutdown: Arc<AtomicBool>) -> Result<MeshStat
         identity.token.clone(),
         Arc::clone(&pending),
         Arc::clone(&shutdown),
+        packets_ready.clone(),
     );
 
     let session = SessionHandles {
@@ -247,6 +251,7 @@ pub fn connect(config: MeshConfig, shutdown: Arc<AtomicBool>) -> Result<MeshStat
                 derp_client,
                 exit_state,
                 shutdown.clone(),
+                packets_ready,
             );
             if had_exit_route {
                 route::emergency_cleanup(&tun_name);
@@ -281,6 +286,7 @@ fn run_session(
     derp_client: derp::DerpClient,
     mut exit_state: Option<route::ExitRouteState>,
     shutdown: Arc<AtomicBool>,
+    packets_ready: crate::wake::Waker,
 ) {
     let mut peers: Vec<Peer> = Vec::new();
     let mut by_addr: HashMap<SocketAddr, usize> = HashMap::new();
@@ -295,7 +301,11 @@ fn run_session(
     let mut last_timer = Instant::now();
     let mut last_stun = Instant::now() - STUN_INTERVAL;
     let mut last_publish = Instant::now();
-    let mut idle = IdleBackoff::new(IDLE_SLEEP_FLOOR, IDLE_SLEEP_CEILING);
+    let mut rest = crate::wake::Rest::new(
+        &[tun_dev.readiness_fd(), udp_fd(&udp)],
+        packets_ready,
+        IdleBackoff::new(IDLE_SLEEP_FLOOR, IDLE_SLEEP_CEILING),
+    );
 
     report_local_endpoints(&handles);
 
@@ -467,9 +477,13 @@ fn run_session(
         }
 
         if busy {
-            idle.reset();
+            rest.busy();
         } else {
-            std::thread::sleep(idle.next());
+            rest.until(crate::wake::next_deadline(&[
+                last_timer + TIMER_TICK,
+                last_publish + PUBLISH_INTERVAL,
+                last_stun + STUN_INTERVAL,
+            ]));
         }
     }
 
@@ -531,10 +545,21 @@ fn resolve_identity(config: &MeshConfig, public_key_b64: &str) -> Result<MeshIde
     Ok(identity)
 }
 
+#[cfg(unix)]
+fn udp_fd(udp: &UdpSocket) -> Option<i32> {
+    Some(std::os::fd::AsRawFd::as_raw_fd(udp))
+}
+
+#[cfg(not(unix))]
+fn udp_fd(_udp: &UdpSocket) -> Option<i32> {
+    None
+}
+
 fn spawn_netmap_poller(
     token: String,
     pending: Arc<Mutex<Option<NetMap>>>,
     shutdown: Arc<AtomicBool>,
+    netmap_ready: crate::wake::Waker,
 ) {
     std::thread::spawn(move || {
         let mut version = 0u64;
@@ -545,6 +570,7 @@ fn spawn_netmap_poller(
                     if let Ok(mut slot) = pending.lock() {
                         *slot = Some(map);
                     }
+                    netmap_ready.wake();
                 }
                 Err(_) => std::thread::sleep(NETMAP_BACKOFF),
             }

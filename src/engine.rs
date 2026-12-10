@@ -31,8 +31,10 @@ fn session_view(status: &MeshStatus) -> SessionView {
 struct Inner {
     state: EngineState,
     status: Option<MeshStatus>,
+    config: Option<MeshConfig>,
     shutdown: Arc<AtomicBool>,
 }
+
 
 /// The one place a tunnel is brought up or torn down. The daemon, the headless
 /// CLI and an in-process GUI all drive this same object.
@@ -46,30 +48,44 @@ impl Engine {
             inner: Mutex::new(Inner {
                 state: EngineState::Idle,
                 status: None,
+                config: None,
                 shutdown: Arc::new(AtomicBool::new(false)),
             }),
         })
     }
 
     pub fn connect(&self, config: MeshConfig) -> Result<Snapshot, String> {
+        let replaces_session = {
+            let inner = self.inner.lock().unwrap();
+            match inner.state {
+                EngineState::Connected => match inner.config.as_ref() {
+                    Some(active) if active.serves_same_session(&config) => return Ok(self.snapshot_of(&inner)),
+                    _ => true,
+                },
+                _ => false,
+            }
+        };
+        if replaces_session {
+            self.disconnect();
+        }
         let shutdown = {
             let mut inner = self.inner.lock().unwrap();
-            match inner.state {
-                EngineState::Connected => return Ok(self.snapshot_of(&inner)),
-                EngineState::Connecting => return Err("already connecting".into()),
-                _ => {}
+            if matches!(inner.state, EngineState::Connecting | EngineState::Connected) {
+                return Err("already connecting".into());
             }
             inner.state = EngineState::Connecting;
             inner.shutdown = Arc::new(AtomicBool::new(false));
             Arc::clone(&inner.shutdown)
         };
         let ssh = config.ssh;
+        let requested = config.clone();
         let result = meshnet::connect(config, Arc::clone(&shutdown));
         let mut inner = self.inner.lock().unwrap();
         match result {
             Ok(status) => {
                 let serving = ssh.then(|| status.clone());
                 inner.status = Some(status);
+                inner.config = Some(requested);
                 inner.state = EngineState::Connected;
                 let snapshot = self.snapshot_of(&inner);
                 drop(inner);
@@ -80,6 +96,7 @@ impl Engine {
             }
             Err(message) => {
                 inner.status = None;
+                inner.config = None;
                 inner.state = EngineState::Failed { message: message.clone() };
                 Err(message)
             }
@@ -90,6 +107,7 @@ impl Engine {
         let (status, shutdown) = {
             let mut inner = self.inner.lock().unwrap();
             inner.shutdown.store(true, Ordering::Relaxed);
+            inner.config = None;
             (inner.status.take(), Arc::clone(&inner.shutdown))
         };
         if let Some(status) = status {
@@ -127,6 +145,13 @@ impl Engine {
             meshapi::leave(&identity.token, &identity.device_id)?;
         }
         meshapi::clear_identity();
+        Ok(self.snapshot())
+    }
+
+    pub fn join_with_token(&self, token: String, name: String) -> Result<Snapshot, String> {
+        self.disconnect();
+        let config = MeshConfig { join_token: Some(token), device_name: name, ..MeshConfig::default() };
+        meshnet::enroll(&config)?;
         Ok(self.snapshot())
     }
 

@@ -1,4 +1,4 @@
-use crate::session;
+use crate::{diag, session};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
@@ -20,6 +20,7 @@ fn hand_over(text: String) -> *mut c_char {
 /// owned by the caller and is released with `nexguard_string_free`.
 #[no_mangle]
 pub unsafe extern "C" fn nexguard_mesh_prepare(config_json: *const c_char) -> *mut c_char {
+    diag::install_capture();
     let Some(config) = borrow(config_json) else {
         return hand_over(r#"{"ok":false,"error":"no configuration"}"#.to_owned());
     };
@@ -31,10 +32,16 @@ pub unsafe extern "C" fn nexguard_mesh_prepare(config_json: *const c_char) -> *m
 /// descriptor this process may own until `nexguard_mesh_stop`.
 #[no_mangle]
 pub unsafe extern "C" fn nexguard_mesh_start(tun_fd: i32, config_json: *const c_char) -> i32 {
+    diag::install_capture();
     match borrow(config_json) {
         Some(config) => session::start(tun_fd, config),
         None => -1,
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nexguard_upload_diagnostics(note: *const c_char, app_log: *const c_char) -> *mut c_char {
+    hand_over(session::upload_diagnostics(borrow(note).unwrap_or_default(), borrow(app_log).unwrap_or_default()))
 }
 
 #[no_mangle]

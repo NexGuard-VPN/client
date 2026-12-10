@@ -1,6 +1,6 @@
 [package]
 name = "nexguard"
-version = "1.20.3"
+version = "1.20.5"
 edition = "2021"
 
 [lib]

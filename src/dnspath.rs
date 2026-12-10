@@ -39,7 +39,7 @@ pub struct PacketDns {
 }
 
 impl PacketDns {
-    pub fn new(zone: Zone, upstream: Option<Box<dyn Upstream>>, mtu: usize) -> Self {
+    pub fn new(zone: Zone, upstream: Option<Box<dyn Upstream>>, mtu: usize, answer_ready: crate::wake::Waker) -> Self {
         let (answered, ready) = channel();
         let capacity = mtu.saturating_sub(IPV4_HEADER_LEN + UDP_HEADER_LEN);
         // A name the mesh does not own is resolved off the packet loop, which
@@ -54,7 +54,8 @@ impl PacketDns {
                 let upstream = Arc::clone(&upstream);
                 let waiting = Arc::clone(&waiting);
                 let answered = answered.clone();
-                std::thread::spawn(move || forward(upstream, waiting, answered, capacity));
+                let answer_ready = answer_ready.clone();
+                std::thread::spawn(move || forward(upstream, waiting, answered, capacity, answer_ready));
             }
             queries
         });
@@ -96,6 +97,7 @@ fn forward(
     waiting: Arc<Mutex<Receiver<Exchange>>>,
     answered: Sender<Vec<u8>>,
     capacity: usize,
+    answer_ready: crate::wake::Waker,
 ) {
     loop {
         let taken = {
@@ -115,6 +117,7 @@ fn forward(
         if answered.send(packet).is_err() {
             return;
         }
+        answer_ready.wake();
     }
 }
 
@@ -329,7 +332,7 @@ mod packet_tests {
 
     #[test]
     fn a_peer_name_is_answered_with_a_packet_the_phone_can_read() {
-        let resolver = PacketDns::new(zone(&[("laptop", PEER)]), None, MTU);
+        let resolver = PacketDns::new(zone(&[("laptop", PEER)]), None, MTU, crate::wake::Waker::new());
         let asked = query("laptop.nexguard", QTYPE_A);
 
         assert!(resolver.intercept(&request(dns::RESOLVER, &asked)));
@@ -343,7 +346,7 @@ mod packet_tests {
 
     #[test]
     fn traffic_to_any_other_address_is_left_alone() {
-        let resolver = PacketDns::new(zone(&[("laptop", PEER)]), None, MTU);
+        let resolver = PacketDns::new(zone(&[("laptop", PEER)]), None, MTU, crate::wake::Waker::new());
         let elsewhere = request(PEER, &query("laptop.nexguard", QTYPE_A));
 
         assert!(!resolver.intercept(&elsewhere));
@@ -354,7 +357,7 @@ mod packet_tests {
     fn an_unknown_name_in_the_mesh_zone_does_not_reach_the_internet() {
         let seen = Arc::new(RwLock::new(Vec::new()));
         let upstream = Canned { response: vec![0xff; 12], seen: Arc::clone(&seen) };
-        let resolver = PacketDns::new(zone(&[]), Some(Box::new(upstream)), MTU);
+        let resolver = PacketDns::new(zone(&[]), Some(Box::new(upstream)), MTU, crate::wake::Waker::new());
 
         assert!(resolver.intercept(&request(dns::RESOLVER, &query("ghost.nexguard", QTYPE_A))));
 
@@ -367,7 +370,7 @@ mod packet_tests {
     fn the_mesh_zone_answers_the_questions_it_has_no_record_for() {
         let seen = Arc::new(RwLock::new(Vec::new()));
         let upstream = Canned { response: vec![0xff; 12], seen: Arc::clone(&seen) };
-        let resolver = PacketDns::new(zone(&[("laptop", PEER)]), Some(Box::new(upstream)), MTU);
+        let resolver = PacketDns::new(zone(&[("laptop", PEER)]), Some(Box::new(upstream)), MTU, crate::wake::Waker::new());
 
         assert!(resolver.intercept(&request(dns::RESOLVER, &query("laptop.nexguard", QTYPE_AAAA))));
 
@@ -384,7 +387,7 @@ mod packet_tests {
         forwarded.extend_from_slice(&[0xc0, 0x0c]);
         let seen = Arc::new(RwLock::new(Vec::new()));
         let upstream = Canned { response: forwarded.clone(), seen: Arc::clone(&seen) };
-        let resolver = PacketDns::new(zone(&[("laptop", PEER)]), Some(Box::new(upstream)), MTU);
+        let resolver = PacketDns::new(zone(&[("laptop", PEER)]), Some(Box::new(upstream)), MTU, crate::wake::Waker::new());
 
         assert!(resolver.intercept(&request(dns::RESOLVER, &asked)));
 
@@ -394,7 +397,7 @@ mod packet_tests {
 
     #[test]
     fn a_truncated_or_nonsense_packet_is_survived() {
-        let resolver = PacketDns::new(zone(&[("laptop", PEER)]), None, MTU);
+        let resolver = PacketDns::new(zone(&[("laptop", PEER)]), None, MTU, crate::wake::Waker::new());
         let whole = request(dns::RESOLVER, &query("laptop.nexguard", QTYPE_A));
 
         for cut in 0..whole.len() {
@@ -491,7 +494,7 @@ mod packet_tests {
 
     fn forwarding(response: Vec<u8>, mtu: usize) -> PacketDns {
         let upstream = Canned { response, seen: Arc::new(RwLock::new(Vec::new())) };
-        PacketDns::new(zone(&[("laptop", PEER)]), Some(Box::new(upstream)), mtu)
+        PacketDns::new(zone(&[("laptop", PEER)]), Some(Box::new(upstream)), mtu, crate::wake::Waker::new())
     }
 
     /// The OPT record a query needs to state the size it can be answered in,
@@ -512,7 +515,7 @@ mod packet_tests {
         let seen = Arc::new(RwLock::new(Vec::new()));
         let upstream =
             Canned { response: answers("example.com", ONE_ANSWER), seen: Arc::clone(&seen) };
-        let resolver = PacketDns::new(zone(&[("laptop", PEER)]), Some(Box::new(upstream)), MTU);
+        let resolver = PacketDns::new(zone(&[("laptop", PEER)]), Some(Box::new(upstream)), MTU, crate::wake::Waker::new());
 
         assert!(resolver.intercept(&request(dns::RESOLVER, &asked)));
         awaited(&resolver);
@@ -576,6 +579,7 @@ mod packet_tests {
             zone(&[("laptop", PEER)]),
             Some(Box::new(upstream) as Box<dyn Upstream>),
             MTU,
+            crate::wake::Waker::new(),
         );
         let asked = query("example.com", QTYPE_A);
 

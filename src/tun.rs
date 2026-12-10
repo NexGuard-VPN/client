@@ -11,6 +11,13 @@ impl TunDevice {
         &self.name
     }
 
+    pub fn readiness_fd(&self) -> Option<i32> {
+        #[cfg(unix)]
+        return Some(self.fd);
+        #[cfg(not(unix))]
+        return None;
+    }
+
     pub fn try_create(mtu: usize) -> Result<Self, String> {
         std::panic::catch_unwind(|| Self::create(mtu))
             .map_err(|e| {
