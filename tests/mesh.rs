@@ -327,6 +327,8 @@ fn rng_index_stays_in_range() {
 
 #[path = "../src/meshtypes.rs"]
 mod meshtypes;
+#[path = "../src/wgpsk.rs"]
+mod wgpsk;
 
 const NETMAP_SAMPLE: &str = r#"{
   "version": 42,
@@ -361,6 +363,26 @@ fn netmap_contract_deserializes() {
     assert!(peer.exit_node);
     assert!(peer.online);
     assert_eq!(peer.routes, vec!["10.0.0.0/24"]);
+}
+
+#[test]
+fn netmap_without_psk_fields_has_no_psk() {
+    let map: meshtypes::NetMap = serde_json::from_str(NETMAP_SAMPLE).unwrap();
+    assert_eq!(map.peers[0].psk_schedule(), wgpsk::PskSchedule::default());
+    assert_eq!(map.peers[0].psk_schedule().effective(i64::MAX), None);
+}
+
+#[test]
+fn netmap_psk_fields_deserialize() {
+    let current = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    let next = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+    let json = format!(
+        r#"{{"peers":[{{"public_key":"cGsx","preshared_key":"{current}","preshared_key_next":"{next}","psk_rotates_at":1800000000}}]}}"#
+    );
+    let map: meshtypes::NetMap = serde_json::from_str(&json).unwrap();
+    let schedule = map.peers[0].psk_schedule();
+    assert_eq!(schedule.effective(1_799_999_999), Some([1u8; 32]));
+    assert_eq!(schedule.effective(1_800_000_000), Some([2u8; 32]));
 }
 
 #[test]

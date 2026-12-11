@@ -147,7 +147,7 @@ pub fn upgrade(
     protocol: &str,
     headers: &[(&str, &str)],
 ) -> Result<UpgradedStream, String> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tlscrypto::install_provider();
 
     let config = tls_config(host)?;
     let sni = rustls::pki_types::ServerName::try_from(sni_for(host))

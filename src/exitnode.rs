@@ -20,6 +20,7 @@ const HOOK_NAT: &str = "POSTROUTING";
 const HOOK_FWD: &str = "FORWARD";
 const TARGET_MASQUERADE: &str = "MASQUERADE";
 const TARGET_ACCEPT: &str = "ACCEPT";
+const TARGET_DROP: &str = "DROP";
 const TARGET_TCPMSS: &str = "TCPMSS";
 const CONNTRACK_STATES: &str = "RELATED,ESTABLISHED";
 const TCP_SYN_FLAGS: [&str; 2] = ["SYN,RST", "SYN"];
@@ -45,6 +46,7 @@ const PFCTL_BIN: &str = "pfctl";
 const PF_STDIN: &str = "-";
 const PF_TOKEN_LABEL: &str = "Token";
 const PF_MAX_MSS: u16 = 1360;
+const PF_ANY: &str = "any";
 
 #[cfg(target_os = "linux")]
 const IPROUTE_BIN: &str = "ip";
@@ -57,6 +59,8 @@ const IFACE_NAME_MAX: usize = 15;
 const CIDR_SEPARATOR: char = '/';
 const PREFIX_MAX_V4: u8 = 32;
 const PREFIX_MAX_V6: u8 = 128;
+const ROUTE_FAMILY: Family = Family::V4;
+const DEFAULT_PREFIX: &str = "0";
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const SUPPORTED: bool = true;
@@ -175,11 +179,79 @@ pub fn validate_iface(name: &str) -> Result<String, String> {
     }
 }
 
-pub struct ExitPlan {
+pub fn parse_route(cidr: &str) -> Result<String, String> {
+    let route = parse_cidr(cidr, ROUTE_FAMILY)?;
+    if route.rsplit_once(CIDR_SEPARATOR).map(|(_, prefix)| prefix) == Some(DEFAULT_PREFIX) {
+        return Err(format!("{} is the default route, which only an exit node serves", route));
+    }
+    Ok(route)
+}
+
+pub fn subnet_routes(advertised: &[String]) -> Vec<String> {
+    let mut routes: Vec<String> = Vec::new();
+    for route in advertised.iter().filter_map(|cidr| parse_route(cidr).ok()) {
+        if !routes.contains(&route) {
+            routes.push(route);
+        }
+    }
+    routes
+}
+
+pub fn approved_routes(advertised: &[String], approved: Option<&[String]>) -> Vec<String> {
+    let routes = subnet_routes(advertised);
+    match approved.map(subnet_routes) {
+        Some(allowed) => routes.into_iter().filter(|route| allowed.contains(route)).collect(),
+        None => routes,
+    }
+}
+
+const UNREPORTED_EXIT_APPROVAL: bool = true;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ServeMode {
+    Idle,
+    Exit,
+    Routes(Vec<String>),
+}
+
+impl ServeMode {
+    pub fn resolve(
+        advertise_exit: bool,
+        advertised_routes: &[String],
+        exit_approved: Option<bool>,
+        approved: Option<&[String]>,
+    ) -> Self {
+        if advertise_exit && exit_approved.unwrap_or(UNREPORTED_EXIT_APPROVAL) {
+            return Self::Exit;
+        }
+        match approved_routes(advertised_routes, approved) {
+            routes if routes.is_empty() => Self::Idle,
+            routes => Self::Routes(routes),
+        }
+    }
+
+    pub fn needs_reapply(&self, next: &ServeMode) -> bool {
+        self != next
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Egress {
     pub iface: String,
+    pub destination: Option<String>,
+}
+
+impl Egress {
+    fn target(&self) -> &str {
+        self.destination.as_deref().unwrap_or(PF_ANY)
+    }
+}
+
+pub struct ExitPlan {
     pub tun: String,
     pub v4: String,
     pub v6: Option<String>,
+    pub egress: Vec<Egress>,
 }
 
 impl ExitPlan {
@@ -189,19 +261,56 @@ impl ExitPlan {
         mesh_cidr_v6: Option<&str>,
         iface: &str,
     ) -> Result<Self, String> {
-        let iface = validate_iface(iface)?;
-        let tun = validate_iface(tun_name)?;
-        if tun == iface {
-            return Err(format!("{} cannot be both tunnel and uplink", tun));
+        Self::build(tun_name, mesh_cidr, mesh_cidr_v6, vec![Self::egress(tun_name, iface, None)?])
+    }
+
+    pub fn scoped(tun_name: &str, mesh_cidr: &str, routes: &[(String, String)]) -> Result<Self, String> {
+        if routes.is_empty() {
+            return Err("no subnet routes to serve".to_owned());
         }
+        let egress = routes
+            .iter()
+            .map(|(route, iface)| Self::egress(tun_name, iface, Some(parse_route(route)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        Self::build(tun_name, mesh_cidr, None, egress)
+    }
+
+    fn egress(tun_name: &str, iface: &str, destination: Option<String>) -> Result<Egress, String> {
+        let iface = validate_iface(iface)?;
+        if iface == tun_name {
+            return Err(format!("{} cannot be both tunnel and uplink", iface));
+        }
+        Ok(Egress { iface, destination })
+    }
+
+    fn build(
+        tun_name: &str,
+        mesh_cidr: &str,
+        mesh_cidr_v6: Option<&str>,
+        egress: Vec<Egress>,
+    ) -> Result<Self, String> {
         Ok(Self {
-            iface,
-            tun,
+            tun: validate_iface(tun_name)?,
             v4: parse_cidr(mesh_cidr, Family::V4)?,
             v6: mesh_cidr_v6
                 .map(|c| parse_cidr(c, Family::V6))
                 .transpose()?,
+            egress,
         })
+    }
+
+    pub fn is_scoped(&self) -> bool {
+        self.egress.iter().any(|e| e.destination.is_some())
+    }
+
+    fn uplinks(&self) -> Vec<&str> {
+        let mut ifaces: Vec<&str> = Vec::new();
+        for egress in &self.egress {
+            if !ifaces.contains(&egress.iface.as_str()) {
+                ifaces.push(&egress.iface);
+            }
+        }
+        ifaces
     }
 
     fn families(&self) -> Vec<(Family, &str)> {
@@ -232,26 +341,52 @@ impl ExitPlan {
             ])
         };
 
-        vec![
+        let to = |egress: &Egress| match egress.destination.as_deref() {
+            Some(route) => vec!["-d".to_owned(), route.to_owned()],
+            None => Vec::new(),
+        };
+        let from = |egress: &Egress| match egress.destination.as_deref() {
+            Some(route) => vec!["-s".to_owned(), route.to_owned()],
+            None => Vec::new(),
+        };
+        let rule = |head: &[&str], scope: Vec<String>, tail: &[&str]| {
+            let args: Vec<&str> = head
+                .iter()
+                .copied()
+                .chain(scope.iter().map(String::as_str))
+                .chain(tail.iter().copied())
+                .collect();
+            argv(bin, &args)
+        };
+
+        let mut plan = vec![
             argv(bin, &["-t", TABLE_NAT, "-N", nat]),
             argv(bin, &["-t", TABLE_NAT, "-A", HOOK_NAT, "-j", nat]),
-            argv(bin, &[
-                "-t", TABLE_NAT, "-A", nat,
-                "-s", cidr, "-o", &self.iface, "-j", TARGET_MASQUERADE,
-            ]),
-            argv(bin, &["-N", fwd]),
-            argv(bin, &["-A", HOOK_FWD, "-j", fwd]),
-            clamp(&self.tun, &self.iface),
-            clamp(&self.iface, &self.tun),
-            argv(bin, &[
-                "-A", fwd, "-i", &self.tun, "-o", &self.iface,
-                "-s", cidr, "-j", TARGET_ACCEPT,
-            ]),
-            argv(bin, &[
-                "-A", fwd, "-i", &self.iface, "-o", &self.tun, "-d", cidr,
-                "-m", "conntrack", "--ctstate", CONNTRACK_STATES, "-j", TARGET_ACCEPT,
-            ]),
-        ]
+        ];
+        plan.extend(self.egress.iter().map(|e| {
+            rule(&["-t", TABLE_NAT, "-A", nat, "-s", cidr], to(e), &["-o", &e.iface, "-j", TARGET_MASQUERADE])
+        }));
+        plan.push(argv(bin, &["-N", fwd]));
+        plan.push(argv(bin, &["-A", HOOK_FWD, "-j", fwd]));
+        for iface in self.uplinks() {
+            plan.push(clamp(&self.tun, iface));
+            plan.push(clamp(iface, &self.tun));
+        }
+        plan.extend(self.egress.iter().map(|e| {
+            rule(&["-A", fwd, "-i", &self.tun, "-o", &e.iface, "-s", cidr], to(e), &["-j", TARGET_ACCEPT])
+        }));
+        plan.extend(self.egress.iter().map(|e| {
+            rule(
+                &["-A", fwd, "-i", &e.iface, "-o", &self.tun],
+                from(e),
+                &["-d", cidr, "-m", "conntrack", "--ctstate", CONNTRACK_STATES, "-j", TARGET_ACCEPT],
+            )
+        }));
+        if self.is_scoped() {
+            plan.push(argv(bin, &["-A", fwd, "-i", &self.tun, "-j", TARGET_DROP]));
+            plan.push(argv(bin, &["-A", fwd, "-o", &self.tun, "-j", TARGET_DROP]));
+        }
+        plan
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -261,18 +396,28 @@ impl ExitPlan {
 
         for (family, cidr) in self.families() {
             let keyword = family.pf_keyword();
-            lines.push(format!(
-                "nat on {iface} {keyword} from {cidr} to any -> ({iface})",
-                iface = self.iface
-            ));
-            filters.push(format!(
-                "pass in on {} {} from {} to any keep state",
-                self.tun, keyword, cidr
-            ));
-            filters.push(format!(
-                "pass out on {iface} {keyword} from ({iface}) to any keep state",
-                iface = self.iface
-            ));
+            if self.is_scoped() {
+                filters.push(format!("block drop in on {} {} from {} to {}", self.tun, keyword, cidr, PF_ANY));
+                filters.push(format!(
+                    "pass in on {tun} {keyword} from {cidr} to ({tun}) keep state",
+                    tun = self.tun
+                ));
+            }
+            for egress in &self.egress {
+                let target = egress.target();
+                lines.push(format!(
+                    "nat on {iface} {keyword} from {cidr} to {target} -> ({iface})",
+                    iface = egress.iface
+                ));
+                filters.push(format!(
+                    "pass in on {} {} from {} to {} keep state",
+                    self.tun, keyword, cidr, target
+                ));
+                filters.push(format!(
+                    "pass out on {iface} {keyword} from ({iface}) to {target} keep state",
+                    iface = egress.iface
+                ));
+            }
         }
 
         lines.extend(filters);
@@ -533,24 +678,40 @@ impl ExitNodeState {
             return Err(UNSUPPORTED_PLATFORM.to_owned());
         }
 
-        let iface = uplink_iface(tun_name)?;
-        let plan = ExitPlan::new(tun_name, mesh_cidr, mesh_cidr_v6, &iface)?;
+        let iface = egress_iface(tun_name, None)?;
+        Self::install(ExitPlan::new(tun_name, mesh_cidr, mesh_cidr_v6, &iface)?)
+    }
 
+    pub fn activate_routes(tun_name: &str, mesh_cidr: &str, advertised: &[String]) -> Result<Self, String> {
+        if !Self::is_supported() {
+            return Err(UNSUPPORTED_PLATFORM.to_owned());
+        }
+
+        let routes: Vec<(String, String)> = subnet_routes(advertised)
+            .into_iter()
+            .filter_map(|route| {
+                egress_iface(tun_name, Some(&route))
+                    .ok()
+                    .filter(|iface| iface != tun_name)
+                    .map(|iface| (route, iface))
+            })
+            .collect();
+        Self::install(ExitPlan::scoped(tun_name, mesh_cidr, &routes)?)
+    }
+
+    fn install(plan: ExitPlan) -> Result<Self, String> {
         Firewall::purge();
+
+        let firewall = Firewall::install(&plan).map_err(|e| {
+            Firewall::purge();
+            e
+        })?;
 
         let mut forwarding = vec![Forwarding::enable(Family::V4)];
         if plan.v6.is_some() {
             forwarding.push(Forwarding::enable(Family::V6));
         }
-
-        match Firewall::install(&plan) {
-            Ok(firewall) => Ok(Self { forwarding, firewall, active: true }),
-            Err(e) => {
-                Firewall::purge();
-                forwarding.iter_mut().for_each(Forwarding::restore);
-                Err(e)
-            }
-        }
+        Ok(Self { forwarding, firewall, active: true })
     }
 
     pub fn cleanup(&mut self) {
@@ -569,10 +730,61 @@ impl Drop for ExitNodeState {
     }
 }
 
+pub struct ExitService {
+    tun_name: String,
+    mesh_cidr: String,
+    advertise_exit: bool,
+    advertised_routes: Vec<String>,
+    mode: ServeMode,
+    state: Option<ExitNodeState>,
+}
+
+impl ExitService {
+    pub fn new(tun_name: &str, mesh_cidr: &str, advertise_exit: bool, advertised_routes: &[String]) -> Self {
+        Self {
+            tun_name: tun_name.to_owned(),
+            mesh_cidr: mesh_cidr.to_owned(),
+            advertise_exit,
+            advertised_routes: advertised_routes.to_vec(),
+            mode: ServeMode::Idle,
+            state: None,
+        }
+    }
+
+    pub fn sync(&mut self, exit_approved: Option<bool>, approved: Option<&[String]>) -> bool {
+        let next = ServeMode::resolve(self.advertise_exit, &self.advertised_routes, exit_approved, approved);
+        if !self.mode.needs_reapply(&next) {
+            return false;
+        }
+        if let Some(mut state) = self.state.take() {
+            state.cleanup();
+        }
+        self.state = match &next {
+            ServeMode::Idle => None,
+            ServeMode::Exit => ExitNodeState::activate(&self.tun_name, &self.mesh_cidr, None).ok(),
+            ServeMode::Routes(routes) => ExitNodeState::activate_routes(&self.tun_name, &self.mesh_cidr, routes).ok(),
+        };
+        self.mode = next;
+        true
+    }
+
+    pub fn serving_exit(&self) -> bool {
+        self.mode == ServeMode::Exit && self.state.is_some()
+    }
+}
+
+fn route_address(route: &str) -> &str {
+    route.split_once(CIDR_SEPARATOR).map_or(route, |(addr, _)| addr)
+}
+
 #[cfg(target_os = "linux")]
-fn uplink_iface(tun_name: &str) -> Result<String, String> {
-    let text = capture(IPROUTE_BIN, &["route", "show", "default"])
-        .ok_or_else(|| "could not read the default route".to_owned())?;
+fn egress_iface(tun_name: &str, route: Option<&str>) -> Result<String, String> {
+    let query = match route {
+        Some(route) => vec!["route", "get", route_address(route)],
+        None => vec!["route", "show", "default"],
+    };
+    let text = capture(IPROUTE_BIN, &query)
+        .ok_or_else(|| "could not read the routing table".to_owned())?;
 
     let mut fallback = None;
     for line in text.lines() {
@@ -600,21 +812,23 @@ fn uplink_iface(tun_name: &str) -> Result<String, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn uplink_iface(tun_name: &str) -> Result<String, String> {
-    let text = capture(NETSTAT_BIN, &["-rn", "-f", "inet"])
-        .ok_or_else(|| "could not read the routing table".to_owned())?;
+fn egress_iface(tun_name: &str, route: Option<&str>) -> Result<String, String> {
+    if route.is_none() {
+        let text = capture(NETSTAT_BIN, &["-rn", "-f", "inet"])
+            .ok_or_else(|| "could not read the routing table".to_owned())?;
 
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 4 || parts[0] != "default" || parts[3] == tun_name {
-            continue;
-        }
-        if parts[1].parse::<Ipv4Addr>().is_ok() {
-            return validate_iface(parts[3]);
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 4 || parts[0] != "default" || parts[3] == tun_name {
+                continue;
+            }
+            if parts[1].parse::<Ipv4Addr>().is_ok() {
+                return validate_iface(parts[3]);
+            }
         }
     }
 
-    capture(ROUTE_BIN, &["-n", "get", "default"])
+    capture(ROUTE_BIN, &["-n", "get", route.map_or("default", route_address)])
         .and_then(|out| {
             out.lines()
                 .filter_map(|l| l.trim().strip_prefix("interface:"))
@@ -626,7 +840,7 @@ fn uplink_iface(tun_name: &str) -> Result<String, String> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn uplink_iface(_tun_name: &str) -> Result<String, String> {
+fn egress_iface(_tun_name: &str, _route: Option<&str>) -> Result<String, String> {
     Err(UNSUPPORTED_PLATFORM.to_owned())
 }
 

@@ -18,7 +18,7 @@ fn session_view(status: &MeshStatus) -> SessionView {
         dns_suffix: status.dns_suffix.clone(),
         tun_name: status.tun_name.clone(),
         exit_node: status.exit_node.clone(),
-        serving_exit: status.serving_exit,
+        serving_exit: status.serving_exit.load(Ordering::Relaxed),
         advertising_exit: status.advertising_exit,
         relay_connected: status.relay_connected.load(Ordering::Relaxed),
         peers: status.peers.lock().map(|p| p.clone()).unwrap_or_default(),

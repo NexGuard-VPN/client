@@ -55,6 +55,10 @@ pub struct MeshSelf {
     pub routes: Vec<String>,
     #[serde(default)]
     pub exit_node: bool,
+    #[serde(default)]
+    pub approved_routes: Option<Vec<String>>,
+    #[serde(default)]
+    pub exit_node_approved: Option<bool>,
 }
 
 #[derive(Clone, serde::Deserialize)]
@@ -75,6 +79,22 @@ pub struct MeshPeer {
     pub routes: Vec<String>,
     #[serde(default)]
     pub online: bool,
+    #[serde(default)]
+    pub preshared_key: Option<String>,
+    #[serde(default)]
+    pub preshared_key_next: Option<String>,
+    #[serde(default)]
+    pub psk_rotates_at: Option<i64>,
+}
+
+impl MeshPeer {
+    pub fn psk_schedule(&self) -> crate::wgpsk::PskSchedule {
+        crate::wgpsk::PskSchedule::parse(
+            self.preshared_key.as_deref(),
+            self.preshared_key_next.as_deref(),
+            self.psk_rotates_at,
+        )
+    }
 }
 
 #[derive(Clone, serde::Deserialize)]
@@ -253,6 +273,8 @@ impl Default for MeshSelf {
             mesh_ip: String::new(),
             routes: Vec::new(),
             exit_node: false,
+            approved_routes: None,
+            exit_node_approved: None,
         }
     }
 }

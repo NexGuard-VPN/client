@@ -271,7 +271,7 @@ fn invite_error(status: u16, body: &str) -> String {
 }
 
 pub fn report_endpoints(token: &str, endpoints: &[String]) -> Result<(), String> {
-    let body = serde_json::json!({ "endpoints": endpoints }).to_string();
+    let body = serde_json::json!({ "endpoints": endpoints, "client_version": env!("CARGO_PKG_VERSION") }).to_string();
     let (status, resp) = http_tls_request(
         &api_host(),
         TlsRequest {

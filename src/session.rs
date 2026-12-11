@@ -262,7 +262,7 @@ pub fn status() -> String {
         "uptime_secs": status.connected_at.elapsed().as_secs(),
         "relay_connected": status.relay_connected.load(Ordering::Relaxed),
         "exit_node": status.exit_node,
-        "serving_exit": status.serving_exit,
+        "serving_exit": status.serving_exit.load(Ordering::Relaxed),
         "peers": peers,
     })
     .to_string()

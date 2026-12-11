@@ -39,7 +39,9 @@ mod stun;
 #[cfg(feature = "gui")]
 pub mod tray;
 pub mod tun;
+mod tlscrypto;
 mod wake;
+mod wgpsk;
 pub use keys::*;
 #[cfg(feature = "gui")]
 mod ui;

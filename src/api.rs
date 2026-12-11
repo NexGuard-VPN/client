@@ -1,7 +1,3 @@
-fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
 fn dechunk(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut pos = 0;
@@ -129,7 +125,7 @@ pub(crate) fn user_agent() -> String {
 
 pub(crate) fn http_tls_request(host: &str, req: TlsRequest) -> Result<(u16, String), String> {
     use std::io::Write;
-    ensure_crypto_provider();
+    crate::tlscrypto::install_provider();
 
     let (sni_host, port) = split_host_port(host);
     let addr = {
@@ -353,7 +349,7 @@ fn download_tls(
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Vec<u8>, String> {
     use std::io::Write;
-    ensure_crypto_provider();
+    crate::tlscrypto::install_provider();
     let addr = {
         use std::net::ToSocketAddrs;
         format!("{}:443", host).to_socket_addrs()

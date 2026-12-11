@@ -12,6 +12,7 @@ use crate::meshapi::{self, MeshIdentity, MeshPeer, NetMap};
 pub use crate::meshtypes::{MeshConfig, MeshPeerView, PeerPath};
 use crate::allowed::{self, Cidr};
 use crate::idle::IdleBackoff;
+use crate::wgpsk::{self, decode_key, PskSchedule};
 use crate::{derp, disco, dns, dnspath, exitnode, protect, route, stun, tun};
 
 pub const BATCH: usize = 64;
@@ -48,7 +49,7 @@ pub struct MeshStatus {
     pub dns_suffix: String,
     pub tun_name: String,
     pub exit_node: Option<String>,
-    pub serving_exit: bool,
+    pub serving_exit: Arc<AtomicBool>,
     pub relay_connected: Arc<AtomicBool>,
     pub peers: Arc<Mutex<Vec<MeshPeerView>>>,
     pub connection_dropped: Arc<AtomicBool>,
@@ -79,6 +80,8 @@ struct Peer {
     foreign: Vec<Cidr>,
     exit_node: bool,
     online: bool,
+    psk: PskSchedule,
+    tunn_psk: Option<wgpsk::Key>,
     tunn: Tunn,
     candidates: Vec<Candidate>,
     best: Option<SocketAddr>,
@@ -169,12 +172,13 @@ pub fn connect(config: MeshConfig, shutdown: Arc<AtomicBool>) -> Result<MeshStat
         None => None,
     };
 
-    let serving = config.advertise_exit_node && !hosted && exitnode::ExitNodeState::is_supported();
-    let exit_node_state = if serving {
-        exitnode::ExitNodeState::activate(&tun_name, &network.cidr, None).ok()
-    } else {
-        None
-    };
+    let forwarding = !hosted && exitnode::ExitNodeState::is_supported();
+    let mut exit_service = forwarding.then(|| {
+        exitnode::ExitService::new(&tun_name, &network.cidr, config.advertise_exit_node, &config.advertise_routes)
+    });
+    if let Some(service) = exit_service.as_mut() {
+        sync_exit_service(service, &netmap);
+    }
 
     let peer_names: Arc<RwLock<HashMap<String, Ipv4Addr>>> =
         Arc::new(RwLock::new(name_map(&netmap.peers)));
@@ -207,7 +211,9 @@ pub fn connect(config: MeshConfig, shutdown: Arc<AtomicBool>) -> Result<MeshStat
         dns_suffix: network.dns_suffix.clone(),
         tun_name: tun_name.clone(),
         exit_node: exit_peer.as_ref().map(|p| p.device_id.clone()),
-        serving_exit: exit_node_state.is_some(),
+        serving_exit: Arc::new(AtomicBool::new(
+            exit_service.as_ref().is_some_and(exitnode::ExitService::serving_exit),
+        )),
         relay_connected: Arc::new(AtomicBool::new(false)),
         peers: Arc::new(Mutex::new(Vec::new())),
         connection_dropped: Arc::new(AtomicBool::new(false)),
@@ -241,7 +247,6 @@ pub fn connect(config: MeshConfig, shutdown: Arc<AtomicBool>) -> Result<MeshStat
     std::thread::spawn(move || {
         {
             let _dns_guard = dns_guard;
-            let _exit_node_state = exit_node_state;
             let _mesh_input = mesh_input;
             run_session(
                 session,
@@ -250,6 +255,7 @@ pub fn connect(config: MeshConfig, shutdown: Arc<AtomicBool>) -> Result<MeshStat
                 udp,
                 derp_client,
                 exit_state,
+                exit_service,
                 shutdown.clone(),
                 packets_ready,
             );
@@ -285,6 +291,7 @@ fn run_session(
     udp: UdpSocket,
     derp_client: derp::DerpClient,
     mut exit_state: Option<route::ExitRouteState>,
+    mut exit_service: Option<exitnode::ExitService>,
     shutdown: Arc<AtomicBool>,
     packets_ready: crate::wake::Waker,
 ) {
@@ -323,6 +330,11 @@ fn run_session(
                 &mut installed_routes,
             );
             rebuild_index(&peers, &mut by_addr, &mut by_key);
+            if let Some(service) = exit_service.as_mut() {
+                if sync_exit_service(service, &map) {
+                    handles.status.serving_exit.store(service.serving_exit(), Ordering::Relaxed);
+                }
+            }
             if let Ok(mut names) = handles.peer_names.write() {
                 *names = name_map(&map.peers);
             }
@@ -440,7 +452,9 @@ fn run_session(
         let now = Instant::now();
         if now.duration_since(last_timer) >= TIMER_TICK {
             last_timer = now;
+            let unix_now = wgpsk::unix_now();
             for peer in peers.iter_mut() {
+                refresh_psk(peer, &private_key, unix_now);
                 match peer.tunn.update_timers(&mut scratch) {
                     TunnResult::WriteToNetwork(data) => {
                         transmit(peer, data, &udp, &derp_client);
@@ -578,6 +592,10 @@ fn spawn_netmap_poller(
     });
 }
 
+fn sync_exit_service(service: &mut exitnode::ExitService, map: &NetMap) -> bool {
+    service.sync(map.device.exit_node_approved, map.device.approved_routes.as_deref())
+}
+
 fn apply_netmap(
     map: &NetMap,
     peers: &mut Vec<Peer>,
@@ -589,6 +607,7 @@ fn apply_netmap(
 ) {
     peers.retain(|p| map.peers.iter().any(|mp| mp.public_key == p.key_b64));
     let exit_active = exit_state.is_some();
+    let unix_now = wgpsk::unix_now();
 
     for entry in &map.peers {
         let key = match decode_key(&entry.public_key) {
@@ -615,17 +634,14 @@ fn apply_netmap(
                 peer.allowed = allowed;
                 peer.exit_node = entry.exit_node;
                 peer.online = entry.online;
+                peer.psk = entry.psk_schedule();
+                refresh_psk(peer, private_key, unix_now);
                 merge_candidates(peer, &entry.endpoints, handles.mesh_network);
             }
             None => {
-                let tunn = Tunn::new(
-                    StaticSecret::from(*private_key),
-                    PublicKey::from(key),
-                    None,
-                    Some(KEEPALIVE_SECS),
-                    PEER_INDEX.fetch_add(1, Ordering::Relaxed),
-                    None,
-                );
+                let psk = entry.psk_schedule();
+                let tunn_psk = psk.effective(unix_now);
+                let tunn = new_tunn(private_key, key, tunn_psk);
                 let mut peer = Peer {
                     device_id: entry.device_id.clone(),
                     name: entry.name.clone(),
@@ -636,6 +652,8 @@ fn apply_netmap(
                     foreign: Vec::new(),
                     exit_node: entry.exit_node,
                     online: entry.online,
+                    psk,
+                    tunn_psk,
                     tunn,
                     candidates: Vec::new(),
                     best: None,
@@ -653,6 +671,24 @@ fn apply_netmap(
     install_peer_routes(&map.peers, tun_dev.name(), installed_routes);
     if let Some(state) = exit_state.as_mut() {
         preserve_exit_paths(peers, &handles.selected_exit, state);
+    }
+}
+
+fn new_tunn(private_key: &[u8; 32], key: [u8; 32], psk: Option<wgpsk::Key>) -> Tunn {
+    Tunn::new(
+        StaticSecret::from(*private_key),
+        PublicKey::from(key),
+        psk,
+        Some(KEEPALIVE_SECS),
+        PEER_INDEX.fetch_add(1, Ordering::Relaxed),
+        None,
+    )
+}
+
+fn refresh_psk(peer: &mut Peer, private_key: &[u8; 32], unix_now: i64) {
+    if let Some(psk) = peer.psk.rebuild_needed(peer.tunn_psk.as_ref(), unix_now) {
+        peer.tunn = new_tunn(private_key, peer.key, psk);
+        peer.tunn_psk = psk;
     }
 }
 
@@ -1191,19 +1227,6 @@ fn is_private(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
     }
-}
-
-fn decode_key(value: &str) -> Option<[u8; 32]> {
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(value.trim())
-        .ok()?;
-    if bytes.len() != 32 {
-        return None;
-    }
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&bytes);
-    Some(key)
 }
 
 fn decode_secret(value: &str) -> Vec<u8> {

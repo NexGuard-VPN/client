@@ -29,7 +29,9 @@ pub mod rng;
 pub mod session;
 mod stun;
 pub mod tun;
+pub mod tlscrypto;
 pub mod wake;
+pub mod wgpsk;
 
 #[cfg(target_os = "android")]
 pub mod android;
